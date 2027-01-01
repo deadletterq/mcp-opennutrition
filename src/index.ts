@@ -1,9 +1,12 @@
-import {McpServer,} from "@modelcontextprotocol/sdk/server/mcp.js";
+import {McpServer} from "@modelcontextprotocol/sdk/server/mcp.js";
+import {SetLevelRequestSchema} from "@modelcontextprotocol/sdk/types.js";
 import {StreamableHTTPServerTransport} from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import {StdioServerTransport} from "@modelcontextprotocol/sdk/server/stdio.js";
-import {SQLiteDBAdapter} from "./SQLiteDBAdapter.js";
+import {SQLiteDBAdapter, type FoodItem} from "./SQLiteDBAdapter.js";
 import {z} from "zod/v3";
-import {createServer} from "node:http";
+import {createServer, type IncomingMessage, type ServerResponse} from "node:http";
+import {realpathSync} from "node:fs";
+import {pathToFileURL} from "node:url";
 
 const CORE_FIELDS = [
   'calories', 'protein', 'carbohydrates', 'total_fat', 'dietary_fiber',
@@ -34,30 +37,51 @@ function filterNutritionFields(
   return filtered;
 }
 
+export interface FoodDBAdapter {
+  searchByName(query: string, page?: number, pageSize?: number): Promise<FoodItem[]>;
+  getAll(page: number, pageSize: number): Promise<FoodItem[]>;
+  getById(id: string): Promise<FoodItem | null>;
+  getByEan13(ean13: string): Promise<FoodItem | null>;
+}
+
 const SearchFoodByNameRequestSchema = z.object({
-  query: z.string().min(1, 'Search query must not be empty'),
-  page: z.number().min(1).optional().default(1),
-  pageSize: z.number().optional().default(5),
+  query: z.string().min(1, 'Search query must not be empty').describe(
+    'Food name, brand name, or partial keyword to search for (case-insensitive).'
+  ),
+  page: z.number().min(1).optional().default(1).describe(
+    '1-based page number for paginated search results (defaults to 1).'
+  ),
+  pageSize: z.number().min(1).optional().default(5).describe(
+    'Maximum number of food items to return per page (defaults to 5).'
+  ),
   fields: FieldsSchema,
 });
 
 const GetFoodsRequestSchema = z.object({
-  page: z.number().min(1).optional().default(1),
-  pageSize: z.number().optional().default(5),
+  page: z.number().min(1).optional().default(1).describe(
+    '1-based page number for paginated food results (defaults to 1).'
+  ),
+  pageSize: z.number().min(1).optional().default(5).describe(
+    'Maximum number of food items to return per page (defaults to 5).'
+  ),
   fields: FieldsSchema,
 });
 
 const GetFoodByIdRequestSchema = z.object({
-  id: z.string().startsWith("fd_", "Food ID must start with 'fd_'"),
+  id: z.string().startsWith("fd_", "Food ID must start with 'fd_'").describe(
+    'OpenNutrition food identifier prefixed with "fd_" (for example, "fd_12345").'
+  ),
   fields: FieldsSchema,
 });
 
 const GetFoodByEan13RequestSchema = z.object({
-  ean_13: z.string().length(13, "EAN-13 must be exactly 13 characters long"),
+  ean_13: z.string().length(13, "EAN-13 must be exactly 13 characters long").describe(
+    'Exact 13-character EAN-13 product barcode string (for example, "4006381333931").'
+  ),
   fields: FieldsSchema,
 });
 
-class MCPServer {
+export class MCPServer {
   private readonly server = new McpServer({
     name: "mcp-opennutrition",
     version: "1.0.0",
@@ -86,8 +110,9 @@ If there is any possibility that a user request involves food, nutrition, or die
   });
 
   constructor(
-      private readonly db: SQLiteDBAdapter,
+      private readonly db: FoodDBAdapter,
   ) {
+    this.server.server.setRequestHandler(SetLevelRequestSchema, async () => ({}));
     this.server.tool(
       "search-food-by-name",
       `MANDATORY: Use this tool ANY time you need to search for foods by name, synonym, or partial name. If a user provides a food name (common, brand, or alternate) or requests foods by name, you MUST use this tool. Not using this tool in these scenarios is an error. Do NOT use for non-food queries.
@@ -252,9 +277,89 @@ The \`fields\` parameter controls which nutrition fields are returned. If omitte
     });
   }
 
-  async connect(transport: StreamableHTTPServerTransport | StdioServerTransport): Promise<void> {
+  async connect(transport: Parameters<McpServer["connect"]>[0]): Promise<void> {
     return this.server.connect(transport);
   }
+
+  async close(): Promise<void> {
+    return this.server.close();
+  }
+}
+
+const SUPPORTED_PROTOCOL_VERSIONS = new Set([
+  "2024-11-05",
+  "2025-03-26",
+  "2025-06-18",
+  "2025-11-25",
+]);
+
+export function createHttpHandler(db: FoodDBAdapter) {
+  return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    if (req.method !== "POST") {
+      res.writeHead(405, {
+        Allow: "POST",
+        "Content-Type": "application/json",
+      });
+      res.end(JSON.stringify({
+        jsonrpc: "2.0",
+        error: {
+          code: -32000,
+          message: "Method Not Allowed: stateless MCP HTTP endpoint accepts POST only.",
+        },
+        id: null,
+      }));
+      return;
+    }
+
+    const rawVersionHeader = req.headers["mcp-protocol-version"];
+    const protocolVersion = Array.isArray(rawVersionHeader) ? rawVersionHeader[0] : rawVersionHeader;
+    if (protocolVersion !== undefined && !SUPPORTED_PROTOCOL_VERSIONS.has(protocolVersion)) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        jsonrpc: "2.0",
+        error: {
+          code: -32600,
+          message: `Unsupported MCP-Protocol-Version header: ${protocolVersion}`,
+        },
+        id: null,
+      }));
+      return;
+    }
+
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+    });
+    const mcpServer = new MCPServer(db);
+    let closed = false;
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      void transport.close();
+      void mcpServer.close();
+    };
+    res.on("close", cleanup);
+
+    try {
+      await mcpServer.connect(transport);
+      await transport.handleRequest(req, res);
+    } catch (error) {
+      cleanup();
+      if (!res.headersSent) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          jsonrpc: "2.0",
+          error: {
+            code: -32603,
+            message: "Internal server error",
+          },
+          id: null,
+        }));
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+      console.error("Error handling MCP HTTP request:", error);
+    }
+  };
 }
 
 async function main() {
@@ -263,16 +368,9 @@ async function main() {
   const useHttp = process.argv.includes("--http");
 
   if (useHttp) {
-    const httpServer = createServer(async (req, res) => {
-      const transport = new StreamableHTTPServerTransport({
-        sessionIdGenerator: undefined,
-      });
-      const mcpServer = new MCPServer(db);
-      await mcpServer.connect(transport);
-      await transport.handleRequest(req, res);
-    });
+    const httpServer = createServer(createHttpHandler(db));
 
-    const port = process.env.PORT ? parseInt(process.env.PORT) : 9113;
+    const port = process.env.PORT ? parseInt(process.env.PORT, 10) : 9113;
     httpServer.listen(port, () => {
       console.error(`OpenNutrition MCP Server running on HTTP port ${port}`);
     });
@@ -284,7 +382,19 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  console.error("Fatal error in main():", error);
-  process.exit(1);
-});
+function isDirectCliEntry(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(entry)).href;
+  } catch {
+    return import.meta.url === pathToFileURL(entry).href;
+  }
+}
+
+if (isDirectCliEntry()) {
+  main().catch((error) => {
+    console.error("Fatal error in main():", error);
+    process.exit(1);
+  });
+}
