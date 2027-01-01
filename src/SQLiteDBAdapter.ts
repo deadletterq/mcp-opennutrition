@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import path from 'path';
 import {fileURLToPath} from 'url';
 
-interface FoodItem {
+export interface FoodItem {
   id: string;
   name: string;
   description?: string;

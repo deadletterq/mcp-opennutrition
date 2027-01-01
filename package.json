@@ -9,7 +9,10 @@
   "scripts": {
     "build": "rm -rf build && tsc && npm run convert-data && chmod 755 build/index.js",
     "inspector": "tsc && npm run convert-data && npx @modelcontextprotocol/inspector npx tsx src/index.ts",
-    "convert-data": "tsx scripts/decompress-dataset.ts && tsx scripts/tsv-to-sqlite.ts && rm -rf data_local_temp"
+    "convert-data": "tsx scripts/decompress-dataset.ts && tsx scripts/tsv-to-sqlite.ts && rm -rf data_local_temp",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "check:mcp-schemas": "tsx scripts/check-mcp-schemas.ts"
   },
   "files": [
     "build"
@@ -30,7 +33,10 @@
     "@types/node": "^25.3.3",
     "@types/papaparse": "^5.3.16",
     "@types/yauzl": "^3.4.0",
+    "mcp-schema-budget": "^0.1.2",
     "tsx": "^4.21.0",
-    "typescript": "^7.0.2"
+    "typescript": "^7.0.2",
+    "vitest": "^3.2.4",
+    "vitest-mcp-conformance": "^0.1.1"
   }
 }
